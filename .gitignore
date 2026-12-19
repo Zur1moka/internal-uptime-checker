@@ -1,0 +1,5 @@
+bin/
+out/
+*.class
+uptime_history.csv
+.vscode/
