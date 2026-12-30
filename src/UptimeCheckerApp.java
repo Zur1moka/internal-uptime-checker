@@ -58,6 +58,7 @@ public class UptimeCheckerApp extends JFrame {
             .build();
 
     private Timer pollTimer;
+    private final java.util.Set<String> alertingUrls = new java.util.HashSet<>();
 
     public UptimeCheckerApp() {
         setTitle("Internal Website Uptime Checker - Desktop Client (REST/WS Server :9090)");
@@ -145,7 +146,8 @@ public class UptimeCheckerApp extends JFrame {
         btnAdd.addActionListener(e -> addSiteFromInput());
         btnRemove.addActionListener(e -> removeSelectedSite());
         btnCheckNow.addActionListener(e -> postAsync("/api/check-now"));
-        btnStartStop.addActionListener(e -> postAsync("/api/monitor/start"));
+        btnStartStop.setActionCommand("/api/monitor/start");
+        btnStartStop.addActionListener(e -> postAsync(e.getActionCommand()));
         btnSaveConfig.addActionListener(e -> saveConfig());
         btnMock8081.addActionListener(e -> postAsync("/api/mock/8081"));
         btnMock8082.addActionListener(e -> postAsync("/api/mock/8082"));
@@ -185,6 +187,7 @@ public class UptimeCheckerApp extends JFrame {
         updateMockButton(btnMock8082, "8082 (500 Error)", json.contains("\"mock8082\":true"));
         updateMockButton(btnMock8083, "8083 (Timeout)", json.contains("\"mock8083\":true"));
 
+        java.util.List<String> newAlerts = new java.util.ArrayList<>();
         tableModel.setRowCount(0);
         int idx = json.indexOf("\"sites\":[");
         int logsIdx = json.indexOf("],\"logs\":[");
@@ -199,6 +202,8 @@ public class UptimeCheckerApp extends JFrame {
                 String err = extract(obj, "errorType");
                 int fails = extractInt(obj, "consecutiveFailures");
                 String checked = extract(obj, "checkedAt");
+                if (!"CANH BAO".equals(state)) alertingUrls.remove(url);
+                else if (alertingUrls.add(url)) newAlerts.add(name + " (" + url + ")");
                 tableModel.addRow(new Object[]{
                         name, url, state,
                         code > 0 ? code : "-",
@@ -217,6 +222,11 @@ public class UptimeCheckerApp extends JFrame {
             logArea.setText(sb.toString());
             logArea.setCaretPosition(logArea.getDocument().getLength());
         }
+
+        if (!newAlerts.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "Website loi lien tiep:\n" + String.join("\n", newAlerts),
+                    "CANH BAO", JOptionPane.WARNING_MESSAGE);
+        }
     }
 
     private void updateMockButton(JButton btn, String label, boolean active) {
@@ -226,12 +236,19 @@ public class UptimeCheckerApp extends JFrame {
     private java.util.List<String> splitJsonArray(String arr) {
         java.util.List<String> list = new java.util.ArrayList<>();
         boolean inStr = false, esc = false;
-        int depth = 0, start = -1;
+        int depth = 0, start = -1, strStart = -1;
         for (int i = 0; i < arr.length(); i++) {
             char c = arr.charAt(i);
             if (esc) { esc = false; continue; }
             if (c == '\\' && inStr) { esc = true; continue; }
-            if (c == '"') { inStr = !inStr; continue; }
+            if (c == '"') {
+                inStr = !inStr;
+                if (depth == 0) {
+                    if (inStr) strStart = i;
+                    else list.add(arr.substring(strStart + 1, i).replace("\\\"", "\"").replace("\\\\", "\\"));
+                }
+                continue;
+            }
             if (!inStr) {
                 if (c == '{') { if (depth == 0) start = i; depth++; }
                 else if (c == '}') {
@@ -240,9 +257,8 @@ public class UptimeCheckerApp extends JFrame {
                         list.add(arr.substring(start, i + 1));
                         start = -1;
                     }
-                } else if (arr.startsWith("\"", i) && depth == 0) {
-                    int end = arr.indexOf('"', i + 1);
-                    if (end > i) list.add(arr.substring(i + 1, end));
+                } else if (c == ']' && depth == 0) {
+                    break;
                 }
             }
         }

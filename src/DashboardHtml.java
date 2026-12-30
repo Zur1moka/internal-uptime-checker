@@ -120,7 +120,7 @@ public class DashboardHtml {
   </div>
 
   <div class="section">
-    <h3>Bảng trạng thái website</h3>
+    <h3>Bảng trạng thái website — <a href="/api/history">Tải lịch sử (CSV)</a></h3>
     <table>
       <thead>
         <tr>
@@ -129,6 +129,7 @@ public class DashboardHtml {
           <th>Trạng thái</th>
           <th>HTTP</th>
           <th>Phản hồi (ms)</th>
+          <th>Biểu đồ</th>
           <th>Loại lỗi</th>
           <th>Lỗi liên tiếp</th>
           <th>Cập nhật lúc</th>
@@ -202,6 +203,7 @@ function applyState(st) {
       <td><span class="badge ${badgeClass}">${badgeText}</span></td>
       <td>${s.statusCode > 0 ? s.statusCode : '-'}</td>
       <td>${s.responseMs}</td>
+      <td>${spark(s.latencies)}</td>
       <td>${esc(s.errorType)}</td>
       <td>${s.consecutiveFailures}</td>
       <td>${esc(s.checkedAt)}</td>
@@ -219,6 +221,13 @@ function applyState(st) {
   const logBox = document.getElementById('logBox');
   logBox.innerHTML = (st.logs || []).map(l => `<div>${esc(l)}</div>`).join('');
   logBox.scrollTop = logBox.scrollHeight;
+}
+
+function spark(a) {
+  if (!a || a.length < 2) return '-';
+  const max = Math.max(...a, 1);
+  const pts = a.map((v, i) => (i * 90 / (a.length - 1)) + ',' + (22 - v * 20 / max)).join(' ');
+  return `<svg width="90" height="24"><polyline fill="none" stroke="#0b74b8" stroke-width="1.5" points="${pts}"/></svg>`;
 }
 
 function setMockBtn(port, active) {

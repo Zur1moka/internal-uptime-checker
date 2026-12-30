@@ -16,8 +16,9 @@ Công cụ kiểm tra trạng thái website nội bộ công ty viết bằng Ja
   - Các trường `public final`: `up`, `statusCode`, `responseTimeMs`, `errorType`, `detail`, `checkedAt`.
 - `WebsiteChecker.check(String rawUrl, int timeoutMs)` -> trả về `CheckResult`.
 - `MockInternalServers`:
-  - `boolean toggleIntranet() throws IOException` (bật/tắt `http://127.0.0`, trả về `200`)
-  - `boolean toggleHr500() throws IOException` (bật/tắt `http://127.0.0`, trả về `500`)
+  - `boolean toggleIntranet() throws IOException` (bật/tắt `http://127.0.0.1:8081/intranet`, trả về `200`)
+  - `boolean toggleHr500() throws IOException` (bật/tắt `http://127.0.0.1:8082/hr`, trả về `500`)
+  - `boolean toggleSlowTimeout() throws IOException` (bật/tắt `http://127.0.0.1:8083/slow`, phản hồi chậm 4,5 giây)
   - `void stopAll()`
 
 ## Quy trình Git để tránh merge conflict
@@ -31,3 +32,10 @@ Công cụ kiểm tra trạng thái website nội bộ công ty viết bằng Ja
 javac -encoding UTF-8 -d bin src/*.java
 java -cp bin UptimeCheckerApp
 ```
+
+Chạy test: `java -cp bin UptimeTests`
+
+## Server và Web Dashboard
+- `src/UptimeServer.java`: REST API + dashboard (`http://localhost:9090`), WebSocket (cổng 9091), chỉ nghe trên `127.0.0.1`.
+- `src/DashboardHtml.java`: giao diện web; `src/UptimeTests.java`: kiểm thử.
+- Danh sách website lưu ở `sites.txt`, lịch sử ở `uptime_history.csv`.

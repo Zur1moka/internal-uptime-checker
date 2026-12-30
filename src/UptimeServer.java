@@ -40,6 +40,13 @@ public class UptimeServer {
     private final Set<Socket> wsClients = ConcurrentHashMap.newKeySet();
     private final File historyFile = new File("uptime_history.csv");
     private final MockInternalServers mockServers = new MockInternalServers();
+    private final File sitesFile = new File("sites.txt");
+    private final Object checkLock = new Object();
+    private final ExecutorService checkPool = Executors.newFixedThreadPool(8, r -> {
+        Thread t = new Thread(r, "site-check");
+        t.setDaemon(true);
+        return t;
+    });
 
     private final AtomicBoolean monitoring = new AtomicBoolean(true);
     private volatile int intervalSec = 5;
@@ -89,7 +96,7 @@ public class UptimeServer {
                 }
         );
 
-        httpServer = HttpServer.create(new InetSocketAddress(HTTP_PORT), 0);
+        httpServer = HttpServer.create(new InetSocketAddress("127.0.0.1", HTTP_PORT), 0);
         httpServer.setExecutor(httpPool);
         httpServer.createContext("/", this::handleHttp);
         httpServer.start();
@@ -108,15 +115,38 @@ public class UptimeServer {
 
     private void seedDefaultSites() {
         if (!sites.isEmpty()) return;
+        if (sitesFile.exists()) {
+            try {
+                for (String line : java.nio.file.Files.readAllLines(sitesFile.toPath(), StandardCharsets.UTF_8)) {
+                    String[] p = line.split("\t", 2);
+                    if (p.length == 2) sites.add(new SiteMonitor(UUID.randomUUID().toString(), p[0], p[1]));
+                }
+                return;
+            } catch (IOException e) {
+                addLog("Không đọc được sites.txt: " + e.getMessage());
+            }
+        }
         sites.add(new SiteMonitor(UUID.randomUUID().toString(), "Cổng nội bộ (8081)", "http://127.0.0.1:8081/intranet"));
         sites.add(new SiteMonitor(UUID.randomUUID().toString(), "Hệ thống HR (8082)", "http://127.0.0.1:8082/hr"));
         sites.add(new SiteMonitor(UUID.randomUUID().toString(), "Tên miền lỗi DNS", "http://web-khong-ton-tai.local"));
     }
 
+    private void saveSites() {
+        synchronized (sites) {
+            List<String> lines = new ArrayList<>();
+            for (SiteMonitor s : sites) lines.add(s.name + "\t" + s.url);
+            try {
+                java.nio.file.Files.write(sitesFile.toPath(), lines, StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                addLog("Không lưu được sites.txt: " + e.getMessage());
+            }
+        }
+    }
+
     private void startWebSocketServer() throws IOException {
         wsServerSocket = new ServerSocket();
         wsServerSocket.setReuseAddress(true);
-        wsServerSocket.bind(new InetSocketAddress(WS_PORT));
+        wsServerSocket.bind(new InetSocketAddress("127.0.0.1", WS_PORT));
         Thread wsAcceptThread = new Thread(() -> {
             while (running) {
                 try {
@@ -221,8 +251,8 @@ public class UptimeServer {
             } else if ("GET".equals(method) && path.equals("/api/status")) {
                 sendResponse(ex, 200, "application/json; charset=UTF-8", buildStatusJson());
             } else if ("POST".equals(method) && path.equals("/api/sites")) {
-                String name = query.getOrDefault("name", "").trim();
-                String url = query.getOrDefault("url", "").trim();
+                String name = query.getOrDefault("name", "").replaceAll("[\\t\\r\\n]", " ").trim();
+                String url = query.getOrDefault("url", "").replaceAll("[\\t\\r\\n]", " ").trim();
                 if (url.isEmpty()) {
                     sendResponse(ex, 400, "application/json; charset=UTF-8", "{\"error\":\"URL rong\"}");
                 } else {
@@ -231,6 +261,7 @@ public class UptimeServer {
                     synchronized (sites) {
                         sites.add(sm);
                     }
+                    saveSites();
                     addLog("Đã thêm website: " + name + " (" + url + ")");
                     broadcastState();
                     sendResponse(ex, 200, "application/json; charset=UTF-8", "{\"ok\":true}");
@@ -242,10 +273,17 @@ public class UptimeServer {
                     removed = sites.removeIf(s -> s.id.equals(id));
                 }
                 if (removed) {
+                    saveSites();
                     addLog("Đã xóa website id=" + id);
                     broadcastState();
                 }
                 sendResponse(ex, 200, "application/json; charset=UTF-8", "{\"ok\":" + removed + "}");
+            } else if ("GET".equals(method) && path.equals("/api/history")) {
+                String csv = historyFile.exists()
+                        ? java.nio.file.Files.readString(historyFile.toPath())
+                        : "Chua co du lieu";
+                ex.getResponseHeaders().set("Content-Disposition", "attachment; filename=uptime_history.csv");
+                sendResponse(ex, 200, "text/csv; charset=UTF-8", "\uFEFF" + csv);
             } else if ("POST".equals(method) && path.equals("/api/check-now")) {
                 new Thread(this::checkAllSites, "manual-check").start();
                 sendResponse(ex, 200, "application/json; charset=UTF-8", "{\"ok\":true}");
@@ -305,21 +343,20 @@ public class UptimeServer {
         }
     }
 
-    private void startScheduler() {
-        if (scheduler == null || scheduler.isShutdown()) {
-            scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(r, "uptime-scheduler");
-                t.setDaemon(true);
-                return t;
-            });
-        }
+    private synchronized void startScheduler() {
+        if (scheduler != null) scheduler.shutdownNow();
+        scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "uptime-scheduler");
+            t.setDaemon(true);
+            return t;
+        });
         monitoring.set(true);
         scheduler.scheduleWithFixedDelay(this::checkAllSites, 0, intervalSec, TimeUnit.SECONDS);
         addLog("Đã bật giám sát định kỳ mỗi " + intervalSec + " giây.");
         broadcastState();
     }
 
-    private void stopScheduler() {
+    private synchronized void stopScheduler() {
         monitoring.set(false);
         if (scheduler != null) {
             scheduler.shutdownNow();
@@ -334,20 +371,36 @@ public class UptimeServer {
         synchronized (sites) {
             snapshot = new ArrayList<>(sites);
         }
+        List<java.util.concurrent.Callable<Void>> tasks = new ArrayList<>();
         for (SiteMonitor site : snapshot) {
-            CheckResult result = WebsiteChecker.check(site.url, timeoutMs);
-            boolean recovered = site.applyResult(result, alertThreshold);
-            SiteMonitor.appendHistoryCsv(historyFile, site, result);
-
-            if (site.alerting && site.consecutiveFailures >= alertThreshold) {
-                addLog("[CẢNH BÁO] " + site.name + " lỗi " + site.consecutiveFailures
-                        + " lần liên tiếp - " + result.errorType + ": " + result.detail);
-            } else if (recovered) {
-                addLog("[PHỤC HỒI] " + site.name + " hoạt động trở lại (HTTP "
-                        + result.statusCode + ", " + result.responseTimeMs + " ms).");
+            tasks.add(() -> {
+                checkSite(site);
+                return null;
+            });
+        }
+        synchronized (checkLock) {
+            try {
+                checkPool.invokeAll(tasks);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
         }
         broadcastState();
+    }
+
+    private void checkSite(SiteMonitor site) {
+        CheckResult result = WebsiteChecker.check(site.url, timeoutMs);
+        boolean wasAlerting = site.alerting;
+        boolean recovered = site.applyResult(result, alertThreshold);
+        SiteMonitor.appendHistoryCsv(historyFile, site, result);
+
+        if (!wasAlerting && site.alerting) {
+            addLog("[CẢNH BÁO] " + site.name + " lỗi " + site.consecutiveFailures
+                    + " lần liên tiếp - " + result.errorType + ": " + result.detail);
+        } else if (recovered) {
+            addLog("[PHỤC HỒI] " + site.name + " hoạt động trở lại (HTTP "
+                    + result.statusCode + ", " + result.responseTimeMs + " ms).");
+        }
     }
 
     private void addLog(String line) {
@@ -396,7 +449,6 @@ public class UptimeServer {
     private void sendResponse(HttpExchange ex, int status, String contentType, String body) throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().set("Content-Type", contentType);
-        ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
         ex.sendResponseHeaders(status, bytes.length);
         try (OutputStream os = ex.getResponseBody()) {
             os.write(bytes);
