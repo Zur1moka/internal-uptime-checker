@@ -32,7 +32,7 @@ public class WebsiteChecker {
             conn.setInstanceFollowRedirects(true);
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
-            conn.setRequestProperty("User-Agent", "InternalUptimeChecker/1.0");
+            conn.setRequestProperty("User-Agent", "InternalUptimeChecker/2.0");
 
             int code = conn.getResponseCode();
             long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
@@ -66,6 +66,9 @@ public class WebsiteChecker {
         } catch (IOException e) {
             return new CheckResult(false, -1, elapsed(start), "IO_ERROR",
                     e.getMessage() == null ? "Loi mang" : e.getMessage(), now);
+        } catch (Exception e) {
+            return new CheckResult(false, -1, elapsed(start), "UNKNOWN_ERROR",
+                    e.getMessage() == null ? "Loi khong xac dinh" : e.getMessage(), now);
         } finally {
             if (conn != null) {
                 conn.disconnect();
