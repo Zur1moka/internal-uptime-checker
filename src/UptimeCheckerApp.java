@@ -1,16 +1,15 @@
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
+import java.awt.Desktop;
 import java.awt.FlowLayout;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
-import java.io.File;
-import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
 import javax.swing.JFrame;
@@ -25,16 +24,17 @@ import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.SpinnerNumberModel;
 import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.DefaultTableModel;
 
 public class UptimeCheckerApp extends JFrame {
+    private static final String BASE_URL = "http://127.0.0.1:" + UptimeServer.HTTP_PORT;
     private static final String[] COLUMNS = {
         "Ten website", "URL", "Trang thai", "HTTP", "Phan hoi (ms)",
         "Loai loi", "Loi lien tiep", "Cap nhat luc"
     };
 
-    private final List<SiteMonitor> sites = new ArrayList<>();
     private final DefaultTableModel tableModel = new DefaultTableModel(COLUMNS, 0) {
         @Override
         public boolean isCellEditable(int row, int column) {
@@ -50,27 +50,50 @@ public class UptimeCheckerApp extends JFrame {
     private final JButton btnStartStop = new JButton("Bat dau giam sat");
     private final JButton btnMock8081 = new JButton("Bat web noi bo 8081 (200 OK)");
     private final JButton btnMock8082 = new JButton("Bat web noi bo 8082 (500 Error)");
+    private final JButton btnMock8083 = new JButton("Bat web noi bo 8083 (Timeout)");
+    private final JButton btnWebDashboard = new JButton("Mo Web Dashboard");
 
-    private final File historyFile = new File("uptime_history.csv");
-    private final MockInternalServers mockServers = new MockInternalServers();
-    private ScheduledExecutorService scheduler;
+    private final HttpClient http = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(2))
+            .build();
+
+    private Timer pollTimer;
 
     public UptimeCheckerApp() {
-        setTitle("Internal Website Uptime Checker - Nhom 2 thanh vien");
-        setSize(1080, 620);
+        setTitle("Internal Website Uptime Checker - Desktop Client (REST/WS Server :9090)");
+        setSize(1120, 640);
         setLocationRelativeTo(null);
         setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
 
+        ensureServerRunning();
         buildUi();
-        seedDefaultSites();
+        startPolling();
 
         addWindowListener(new WindowAdapter() {
             @Override
             public void windowClosed(WindowEvent e) {
-                stopMonitoring();
-                mockServers.stopAll();
+                if (pollTimer != null) pollTimer.stop();
             }
         });
+    }
+
+    private void ensureServerRunning() {
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create(BASE_URL + "/api/health"))
+                    .timeout(Duration.ofMillis(800))
+                    .GET()
+                    .build();
+            http.send(req, HttpResponse.BodyHandlers.ofString());
+        } catch (Exception e) {
+            new Thread(() -> {
+                try {
+                    UptimeServer.getInstance().start();
+                } catch (Exception ex) {
+                    SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(this,
+                            "Khong khoi dong duoc server: " + ex.getMessage()));
+                }
+            }).start();
+        }
     }
 
     private void buildUi() {
@@ -93,10 +116,14 @@ public class UptimeCheckerApp extends JFrame {
         controlPanel.add(new JLabel("Canh bao sau (lan loi):"));
         controlPanel.add(spThreshold);
         JButton btnCheckNow = new JButton("Kiem tra ngay");
+        JButton btnSaveConfig = new JButton("Luu cau hinh");
         controlPanel.add(btnStartStop);
         controlPanel.add(btnCheckNow);
+        controlPanel.add(btnSaveConfig);
         controlPanel.add(btnMock8081);
         controlPanel.add(btnMock8082);
+        controlPanel.add(btnMock8083);
+        controlPanel.add(btnWebDashboard);
 
         topPanel.add(addPanel, BorderLayout.NORTH);
         topPanel.add(controlPanel, BorderLayout.SOUTH);
@@ -107,10 +134,9 @@ public class UptimeCheckerApp extends JFrame {
         logArea.setEditable(false);
 
         JScrollPane tableScroll = new JScrollPane(table);
-        tableScroll.setBorder(BorderFactory.createTitledBorder("Bang trang thai website noi bo"));
+        tableScroll.setBorder(BorderFactory.createTitledBorder("Bang trang thai website noi bo (du lieu tu Server REST)"));
         JScrollPane logScroll = new JScrollPane(logArea);
-        logScroll.setBorder(BorderFactory.createTitledBorder(
-                "Canh bao & nhat ky (lich su luu tai uptime_history.csv)"));
+        logScroll.setBorder(BorderFactory.createTitledBorder("Canh bao & nhat ky (lich su luu tai uptime_history.csv)"));
 
         JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, tableScroll, logScroll);
         split.setResizeWeight(0.68);
@@ -118,167 +144,244 @@ public class UptimeCheckerApp extends JFrame {
 
         btnAdd.addActionListener(e -> addSiteFromInput());
         btnRemove.addActionListener(e -> removeSelectedSite());
-        btnCheckNow.addActionListener(e -> runOneRoundAsync());
-        btnStartStop.addActionListener(e -> toggleMonitoring());
-        btnMock8081.addActionListener(e -> toggleMock8081());
-        btnMock8082.addActionListener(e -> toggleMock8082());
+        btnCheckNow.addActionListener(e -> postAsync("/api/check-now"));
+        btnStartStop.addActionListener(e -> postAsync("/api/monitor/start"));
+        btnSaveConfig.addActionListener(e -> saveConfig());
+        btnMock8081.addActionListener(e -> postAsync("/api/mock/8081"));
+        btnMock8082.addActionListener(e -> postAsync("/api/mock/8082"));
+        btnMock8083.addActionListener(e -> postAsync("/api/mock/8083"));
+        btnWebDashboard.addActionListener(e -> openWebDashboard());
     }
 
-    private void seedDefaultSites() {
-        String loopback = "127.0.0" + ".1";
-        addSite(new SiteMonitor("Cong noi bo (8081)", "http://" + loopback + ":8081/intranet"));
-        addSite(new SiteMonitor("He thong HR (8082)", "http://" + loopback + ":8082/hr"));
-        addSite(new SiteMonitor("Ten mien loi DNS", "http://web-khong-ton-tai.local"));
-        appendLog("San sang. Bam 'Bat web noi bo 8081' roi 'Bat dau giam sat' de test nhanh.");
+    private void startPolling() {
+        pollTimer = new Timer(1200, e -> pollStatusAsync());
+        pollTimer.start();
+        pollStatusAsync();
+    }
+
+    private void pollStatusAsync() {
+        new Thread(() -> {
+            try {
+                HttpRequest req = HttpRequest.newBuilder(URI.create(BASE_URL + "/api/status"))
+                        .timeout(Duration.ofSeconds(2))
+                        .GET()
+                        .build();
+                HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
+                if (res.statusCode() == 200) {
+                    SwingUtilities.invokeLater(() -> applyStatusJson(res.body()));
+                }
+            } catch (Exception ignored) {
+            }
+        }).start();
+    }
+
+    private void applyStatusJson(String json) {
+        // Simple lightweight parse using known fields from server
+        boolean mon = json.contains("\"monitoring\":true");
+        btnStartStop.setText(mon ? "Dung giam sat" : "Bat dau giam sat");
+        btnStartStop.setActionCommand(mon ? "/api/monitor/stop" : "/api/monitor/start");
+
+        updateMockButton(btnMock8081, "8081 (200 OK)", json.contains("\"mock8081\":true"));
+        updateMockButton(btnMock8082, "8082 (500 Error)", json.contains("\"mock8082\":true"));
+        updateMockButton(btnMock8083, "8083 (Timeout)", json.contains("\"mock8083\":true"));
+
+        tableModel.setRowCount(0);
+        int idx = json.indexOf("\"sites\":[");
+        int logsIdx = json.indexOf("],\"logs\":[");
+        if (idx >= 0 && logsIdx > idx) {
+            String sitesPart = json.substring(idx + 9, logsIdx);
+            for (String obj : splitJsonArray(sitesPart)) {
+                String name = extract(obj, "name");
+                String url = extract(obj, "url");
+                String state = extract(obj, "state");
+                int code = extractInt(obj, "statusCode");
+                long ms = extractLong(obj, "responseMs");
+                String err = extract(obj, "errorType");
+                int fails = extractInt(obj, "consecutiveFailures");
+                String checked = extract(obj, "checkedAt");
+                tableModel.addRow(new Object[]{
+                        name, url, state,
+                        code > 0 ? code : "-",
+                        ms, err, fails, checked
+                });
+            }
+        }
+
+        int logStart = json.indexOf("\"logs\":[");
+        if (logStart >= 0) {
+            String logsPart = json.substring(logStart + 8);
+            StringBuilder sb = new StringBuilder();
+            for (String l : splitJsonArray(logsPart)) {
+                sb.append(l).append("\n");
+            }
+            logArea.setText(sb.toString());
+            logArea.setCaretPosition(logArea.getDocument().getLength());
+        }
+    }
+
+    private void updateMockButton(JButton btn, String label, boolean active) {
+        btn.setText((active ? "Tat " : "Bat ") + label);
+    }
+
+    private java.util.List<String> splitJsonArray(String arr) {
+        java.util.List<String> list = new java.util.ArrayList<>();
+        boolean inStr = false, esc = false;
+        int depth = 0, start = -1;
+        for (int i = 0; i < arr.length(); i++) {
+            char c = arr.charAt(i);
+            if (esc) { esc = false; continue; }
+            if (c == '\\' && inStr) { esc = true; continue; }
+            if (c == '"') { inStr = !inStr; continue; }
+            if (!inStr) {
+                if (c == '{') { if (depth == 0) start = i; depth++; }
+                else if (c == '}') {
+                    depth--;
+                    if (depth == 0 && start >= 0) {
+                        list.add(arr.substring(start, i + 1));
+                        start = -1;
+                    }
+                } else if (arr.startsWith("\"", i) && depth == 0) {
+                    int end = arr.indexOf('"', i + 1);
+                    if (end > i) list.add(arr.substring(i + 1, end));
+                }
+            }
+        }
+        return list;
+    }
+
+    private String extract(String obj, String key) {
+        String pat = "\"" + key + "\":\"";
+        int i = obj.indexOf(pat);
+        if (i < 0) return "-";
+        int start = i + pat.length();
+        StringBuilder sb = new StringBuilder();
+        boolean esc = false;
+        for (int j = start; j < obj.length(); j++) {
+            char c = obj.charAt(j);
+            if (esc) { sb.append(c); esc = false; }
+            else if (c == '\\') esc = true;
+            else if (c == '"') break;
+            else sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    private int extractInt(String obj, String key) {
+        String pat = "\"" + key + "\":";
+        int i = obj.indexOf(pat);
+        if (i < 0) return 0;
+        int start = i + pat.length();
+        int end = start;
+        while (end < obj.length() && (obj.charAt(end) == '-' || Character.isDigit(obj.charAt(end)))) end++;
+        try { return Integer.parseInt(obj.substring(start, end)); } catch (Exception e) { return 0; }
+    }
+
+    private long extractLong(String obj, String key) {
+        String pat = "\"" + key + "\":";
+        int i = obj.indexOf(pat);
+        if (i < 0) return 0;
+        int start = i + pat.length();
+        int end = start;
+        while (end < obj.length() && (obj.charAt(end) == '-' || Character.isDigit(obj.charAt(end)))) end++;
+        try { return Long.parseLong(obj.substring(start, end)); } catch (Exception e) { return 0; }
     }
 
     private void addSiteFromInput() {
         String name = txtName.getText().trim();
         String url = txtUrl.getText().trim();
         if (url.isEmpty()) {
-            JOptionPane.showMessageDialog(this, "Vui long nhap URL (bat dau bang http:// hoac https://).");
+            JOptionPane.showMessageDialog(this, "Vui long nhap URL.");
             return;
         }
-        if (name.isEmpty()) {
-            name = url;
+        try {
+            String encodedUrl = java.net.URLEncoder.encode(url, java.nio.charset.StandardCharsets.UTF_8);
+            String encodedName = java.net.URLEncoder.encode(name, java.nio.charset.StandardCharsets.UTF_8);
+            postAsync("/api/sites?name=" + encodedName + "&url=" + encodedUrl);
+            txtName.setText("");
+            txtUrl.setText("");
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(this, "Loi: " + ex.getMessage());
         }
-        addSite(new SiteMonitor(name, url));
-        txtName.setText("");
-        txtUrl.setText("");
-    }
-
-    private void addSite(SiteMonitor site) {
-        sites.add(site);
-        tableModel.addRow(toRow(site));
     }
 
     private void removeSelectedSite() {
         int row = table.getSelectedRow();
-        if (row >= 0 && row < sites.size()) {
-            sites.remove(row);
-            tableModel.removeRow(row);
-        }
-    }
-
-    private void toggleMonitoring() {
-        if (scheduler != null) {
-            stopMonitoring();
-            return;
-        }
-        int intervalSec = (Integer) spInterval.getValue();
-        scheduler = Executors.newSingleThreadScheduledExecutor();
-        scheduler.scheduleWithFixedDelay(this::checkAllSites, 0, intervalSec, TimeUnit.SECONDS);
-        btnStartStop.setText("Dung giam sat");
-        appendLog("Da bat giam sat dinh ky moi " + intervalSec + " giay.");
-    }
-
-    private void stopMonitoring() {
-        if (scheduler != null) {
-            scheduler.shutdownNow();
-            scheduler = null;
-            btnStartStop.setText("Bat dau giam sat");
-            appendLog("Da dung giam sat dinh ky.");
-        }
-    }
-
-    private void runOneRoundAsync() {
-        new Thread(this::checkAllSites).start();
-    }
-
-    private void checkAllSites() {
-        int threshold = (Integer) spThreshold.getValue();
-        List<SiteMonitor> snapshot;
-        synchronized (sites) {
-            snapshot = new ArrayList<>(sites);
-        }
-
-        for (SiteMonitor site : snapshot) {
-            CheckResult result = WebsiteChecker.check(site.url, 3000);
-            boolean recovered = site.applyResult(result, threshold);
-            SiteMonitor.appendHistoryCsv(historyFile, site, result);
-
-            SwingUtilities.invokeLater(() -> {
-                refreshTableRow(site);
-                if (site.alerting && site.consecutiveFailures >= threshold) {
-                    appendLog("[CANH BAO] " + site.name + " (" + site.url + ") loi "
-                            + site.consecutiveFailures + " lan lien tiep - "
-                            + result.errorType + ": " + result.detail);
-                } else if (recovered) {
-                    appendLog("[PHUC HOI] " + site.name + " da hoat dong tro lai (HTTP "
-                            + result.statusCode + ", " + result.responseTimeMs + " ms).");
+        if (row < 0) return;
+        String id = extract(tableModel.getValueAt(row, 1).toString(), "id");
+        // Find id from current status by matching URL
+        String url = String.valueOf(tableModel.getValueAt(row, 1));
+        new Thread(() -> {
+            try {
+                HttpRequest req = HttpRequest.newBuilder(URI.create(BASE_URL + "/api/status")).GET().build();
+                HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
+                String json = res.body();
+                int pos = json.indexOf("\"url\":\"" + url + "\"");
+                if (pos > 0) {
+                    int idPos = json.lastIndexOf("\"id\":\"", pos);
+                    if (idPos > 0) {
+                        int start = idPos + 6;
+                        int end = json.indexOf('"', start);
+                        String siteId = json.substring(start, end);
+                        HttpRequest del = HttpRequest.newBuilder(
+                                URI.create(BASE_URL + "/api/sites?id=" + siteId))
+                                .DELETE().build();
+                        http.send(del, HttpResponse.BodyHandlers.ofString());
+                    }
                 }
-            });
-        }
+            } catch (Exception ignored) {}
+        }).start();
     }
 
-    private void refreshTableRow(SiteMonitor site) {
-        int idx = sites.indexOf(site);
-        if (idx < 0) {
-            return;
-        }
-        Object[] row = toRow(site);
-        for (int col = 0; col < row.length; col++) {
-            tableModel.setValueAt(row[col], idx, col);
-        }
+    private void saveConfig() {
+        int interval = (Integer) spInterval.getValue();
+        int threshold = (Integer) spThreshold.getValue();
+        postAsync("/api/config?intervalSec=" + interval + "&threshold=" + threshold);
     }
 
-    private Object[] toRow(SiteMonitor s) {
-        String codeText = s.lastStatusCode > 0 ? String.valueOf(s.lastStatusCode) : "-";
-        return new Object[] {
-            s.name, s.url, s.state, codeText, s.lastResponseMs,
-            s.lastErrorType, s.consecutiveFailures, s.lastCheckedAt
-        };
+    private void postAsync(String path) {
+        new Thread(() -> {
+            try {
+                HttpRequest req = HttpRequest.newBuilder(URI.create(BASE_URL + path))
+                        .POST(HttpRequest.BodyPublishers.noBody())
+                        .build();
+                http.send(req, HttpResponse.BodyHandlers.ofString());
+            } catch (Exception ignored) {
+            }
+        }).start();
     }
 
-    private void toggleMock8081() {
+    private void openWebDashboard() {
         try {
-            boolean running = mockServers.toggleIntranet();
-            btnMock8081.setText(running ? "Tat web noi bo 8081" : "Bat web noi bo 8081 (200 OK)");
-            appendLog(running ? "Da bat web gia lap cong 8081 (200 OK)."
-                              : "Da tat web gia lap 8081.");
-        } catch (IOException ex) {
-            JOptionPane.showMessageDialog(this, "Khong mo duoc cong 8081: " + ex.getMessage());
+            Desktop.getDesktop().browse(URI.create("http://localhost:" + UptimeServer.HTTP_PORT));
+        } catch (Exception e) {
+            JOptionPane.showMessageDialog(this, "Khong mo duoc trinh duyet: " + e.getMessage());
         }
     }
 
-    private void toggleMock8082() {
-        try {
-            boolean running = mockServers.toggleHr500();
-            btnMock8082.setText(running ? "Tat web noi bo 8082" : "Bat web noi bo 8082 (500 Error)");
-            appendLog(running ? "Da bat web gia lap cong 8082 (500 Error)."
-                              : "Da tat web gia lap 8082.");
-        } catch (IOException ex) {
-            JOptionPane.showMessageDialog(this, "Khong mo duoc cong 8082: " + ex.getMessage());
+    private static class StatusRowRenderer extends DefaultTableCellRenderer {
+        @Override
+        public Component getTableCellRendererComponent(
+                JTable table, Object value, boolean isSelected,
+                boolean hasFocus, int row, int column) {
+            Component c = super.getTableCellRendererComponent(
+                    table, value, isSelected, hasFocus, row, column);
+            if (!isSelected) {
+                String state = String.valueOf(table.getValueAt(row, 2));
+                if ("UP".equals(state)) {
+                    c.setBackground(new Color(214, 245, 214));
+                } else if ("DOWN".equals(state)) {
+                    c.setBackground(new Color(255, 242, 204));
+                } else if ("CANH BAO".equals(state)) {
+                    c.setBackground(new Color(255, 204, 204));
+                } else {
+                    c.setBackground(Color.WHITE);
+                }
+            }
+            return c;
         }
     }
 
-    private void appendLog(String line) {
-        logArea.append(line + "\n");
-logArea.setCaretPosition(logArea.getDocument().getLength());
-}
-private static class StatusRowRenderer extends DefaultTableCellRenderer {
-@Override
-public Component getTableCellRendererComponent(
-JTable table, Object value, boolean isSelected,
-boolean hasFocus, int row, int column) {
-Component c = super.getTableCellRendererComponent(
-table, value, isSelected, hasFocus, row, column);
-if (!isSelected) {
-String state = String.valueOf(table.getValueAt(row, 2));
-if ("UP".equals(state)) {
-c.setBackground(new Color(214, 245, 214));
-} else if ("DOWN".equals(state)) {
-c.setBackground(new Color(255, 242, 204));
-} else if ("CANH BAO".equals(state)) {
-c.setBackground(new Color(255, 204, 204));
-} else {
-c.setBackground(Color.WHITE);
-}
-}
-return c;
-}
-}
-public static void main(String[] args) {
-SwingUtilities.invokeLater(() -> new UptimeCheckerApp().setVisible(true));
-}
+    public static void main(String[] args) {
+        SwingUtilities.invokeLater(() -> new UptimeCheckerApp().setVisible(true));
+    }
 }
